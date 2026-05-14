@@ -1,0 +1,1417 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<title>Defender</title>
+<style>
+* { margin: 0; padding: 0; box-sizing: border-box; }
+body { background: #000; display: flex; flex-direction: column; align-items: center; justify-content: center; height: 100vh; overflow: hidden; font-family: monospace; }
+canvas { display: block; image-rendering: pixelated; }
+#info { color: #444; font-size: 11px; margin-top: 4px; white-space: nowrap; }
+</style>
+</head>
+<body>
+<canvas id="c"></canvas>
+<div id="info">ARROWS: move &nbsp; SPACE/Z: fire &nbsp; X: smart bomb &nbsp; S: hyperspace &nbsp; R: reverse &nbsp; ENTER: start</div>
+<script>
+const C = document.getElementById('c');
+const ctx = C.getContext('2d');
+const CW = 800, CH = 600;
+C.width = CW; C.height = CH;
+
+// ─── World ───────────────────────────────────────────────────────────────────
+const WORLD_W = 3200;
+const TSEG = 256;          // terrain segments
+const SEG_W = WORLD_W / TSEG;
+const TERRAIN_BASE = 520;  // centre-line y for terrain generation
+const GROUND_Y = CH - 60;  // approximate ground line on screen
+
+// ─── Scanner ─────────────────────────────────────────────────────────────────
+const SC_X = 240, SC_Y = 2, SC_W = 320, SC_H = 52;
+
+// ─── Colours ─────────────────────────────────────────────────────────────────
+const COL = {
+  bg: '#000', star: '#fff',
+  terrain: '#cc6600',
+  player: '#dd44dd', playerDark: '#882288',
+  bullet: '#ffffaa',
+  lander: '#00dd00', landerDark: '#005500',
+  mutant: '#ff44ff',
+  bomber: '#ffaa00',
+  pod: '#ff8800',
+  swarmer: '#ff2200',
+  baiter: '#00ffff',
+  human: '#ff4444',
+  humanCarried: '#ffaa44',
+  explosion: '#ff8800',
+  score: '#00ff44',
+  hud: '#ffff00',
+  scanBorder: '#0055ff',
+  scanBorderWave: '#00ff00',
+  lives: '#ff88ff',
+  bomb: '#ffff55',
+  smartBomb: '#ff6600',
+};
+
+// ─── State ───────────────────────────────────────────────────────────────────
+let STATE = 'title'; // title | playing | dead | gameover | waveclear
+let score = 0, lives = 3, bombs = 3, wave = 1;
+let highScore = 0;
+let waveTimer = 0;     // time in current wave (for baiter spawning)
+let deathTimer = 0;
+let waveClearTimer = 0;
+let waveClearBonus = 0;
+let baitersSpawned = 0;
+let titleTimer = 0;
+let attractPhase = 0;
+let nextExtraLife = 10000;
+let mutantWave = false; // true when all humans were lost this wave
+
+// Camera
+let camX = 0;
+
+// Terrain heights (y values, lower = higher on screen)
+let terrain = [];
+
+// Entities
+let player = {};
+let bullets = [];       // player bullets
+let eBullets = [];      // enemy bullets
+let landers = [];
+let mutants = [];
+let bombers = [];
+let pods = [];
+let swarmers = [];
+let baiters = [];
+let humans = [];
+let particles = [];     // explosion / smart bomb particles
+let stars = [];
+
+// ─── Init / Reset ─────────────────────────────────────────────────────────────
+function initStars() {
+  stars = [];
+  for (let i = 0; i < 120; i++) {
+    stars.push({ x: Math.random() * WORLD_W, y: 20 + Math.random() * (CH - 100), r: Math.random() < 0.1 ? 1.5 : 0.7 });
+  }
+}
+
+function generateTerrain() {
+  terrain = [];
+  let h = TERRAIN_BASE;
+  for (let i = 0; i < TSEG; i++) {
+    h += (Math.random() - 0.5) * 28;
+    h = Math.clamp ? Math.clamp(h, 460, 560) : Math.max(460, Math.min(560, h));
+    terrain.push(h);
+  }
+}
+
+function getTerrainY(wx) {
+  wx = ((wx % WORLD_W) + WORLD_W) % WORLD_W;
+  const raw = wx / SEG_W;
+  const i = Math.floor(raw) % TSEG;
+  const j = (i + 1) % TSEG;
+  const t = raw - Math.floor(raw);
+  return terrain[i] * (1 - t) + terrain[j] * t;
+}
+
+function resetPlayer() {
+  player = {
+    x: camX + CW / 2, y: 250,
+    vx: 0, vy: 0,
+    facing: 1,   // 1=right, -1=left
+    w: 26, h: 12,
+    invTimer: 3.5,
+    hyperTimer: 0,
+    _fireHeld: false,
+  };
+}
+
+function spawnHumans(n) {
+  humans = [];
+  const spacing = WORLD_W / n;
+  for (let i = 0; i < n; i++) {
+    const x = spacing * i + spacing * 0.3 + Math.random() * spacing * 0.4;
+    const y = getTerrainY(x) - 10;
+    humans.push({
+      x, y: y, vy: 0,
+      state: 'stand', // stand | carried | falling | safe
+      carrier: null,
+      catchBonus: 0,
+    });
+  }
+}
+
+function spawnWaveEnemies() {
+  landers = []; mutants = []; bombers = []; pods = []; swarmers = []; baiters = [];
+  bullets = []; eBullets = [];
+  baitersSpawned = 0;
+  waveTimer = 0;
+
+  const numLanders = wave === 1 ? 15 : 20;
+  const numBombers = wave === 1 ? 0 : wave === 2 ? 3 : wave === 3 ? 4 : 5;
+  const numPods    = wave === 1 ? 0 : wave === 2 ? 1 : wave === 3 ? 3 : 4;
+
+  for (let i = 0; i < numLanders; i++) {
+    const x = Math.random() * WORLD_W;
+    landers.push(mkLander(x, 80 + Math.random() * 120));
+  }
+  for (let i = 0; i < numBombers; i++) {
+    bombers.push(mkBomber(Math.random() * WORLD_W, 100 + Math.random() * 200));
+  }
+  for (let i = 0; i < numPods; i++) {
+    pods.push(mkPod(Math.random() * WORLD_W, 80 + Math.random() * 150));
+  }
+}
+
+function mkLander(x, y) {
+  return { x, y, vx: (Math.random()-0.5)*40, vy: 15 + Math.random()*15,
+           state: 'descend', // descend | lock | carry | rise
+           target: null, w: 14, h: 14, shootTimer: 3 + Math.random()*4 };
+}
+function mkMutant(x, y) {
+  return { x, y, vx: (Math.random()-0.5)*80, vy: (Math.random()-0.5)*60, w: 14, h: 14, shootTimer: 1.5 + Math.random()*2 };
+}
+function mkBomber(x, y) {
+  return { x, y, vx: (Math.random() < 0.5 ? 1 : -1) * (40 + Math.random()*30),
+           vy: 0, phase: Math.random()*Math.PI*2, w: 10, h: 8, shootTimer: 2 + Math.random()*3 };
+}
+function mkPod(x, y) {
+  return { x, y, vx: (Math.random()-0.5)*30, vy: (Math.random()-0.5)*20, w: 16, h: 16 };
+}
+function mkSwarmer(x, y) {
+  return { x, y, vx: (Math.random()-0.5)*80, vy: (Math.random()-0.5)*80, w: 6, h: 6, shootTimer: 3 + Math.random()*3 };
+}
+function mkBaiter(x, y) {
+  const dir = x < wrapX(player.x) ? 1 : -1;
+  return { x, y, vx: dir * 180, vy: 0, w: 16, h: 8, shootTimer: 0.8 + Math.random() };
+}
+
+function startGame() {
+  score = 0; lives = 3; bombs = 3; wave = 1;
+  nextExtraLife = 10000;
+  mutantWave = false;
+  generateTerrain();
+  initStars();
+  resetPlayer();
+  camX = player.x - CW / 2;
+  spawnHumans(10);
+  spawnWaveEnemies();
+  STATE = 'playing';
+  particles = [];
+}
+
+// ─── Keys ────────────────────────────────────────────────────────────────────
+const keys = {};
+const justPressed = {};
+window.addEventListener('keydown', e => {
+  if (!keys[e.code]) justPressed[e.code] = true;
+  keys[e.code] = true;
+  if (['ArrowLeft','ArrowRight','ArrowUp','ArrowDown','Space'].includes(e.code)) e.preventDefault();
+});
+window.addEventListener('keyup', e => { keys[e.code] = false; });
+
+function consumeJust(code) { const v = justPressed[code]; justPressed[code] = false; return v; }
+
+// ─── Helpers ─────────────────────────────────────────────────────────────────
+function wrapX(x) { return ((x % WORLD_W) + WORLD_W) % WORLD_W; }
+
+function worldToScreen(wx) {
+  let sx = wx - camX;
+  if (sx < -WORLD_W/2) sx += WORLD_W;
+  if (sx > WORLD_W/2) sx -= WORLD_W;
+  return sx;
+}
+
+function dist(a, b) {
+  let dx = a.x - b.x;
+  while (dx > WORLD_W/2) dx -= WORLD_W;
+  while (dx < -WORLD_W/2) dx += WORLD_W;
+  const dy = a.y - b.y;
+  return Math.sqrt(dx*dx + dy*dy);
+}
+
+function rectHit(a, b) {
+  let dx = a.x - b.x;
+  while (dx > WORLD_W/2) dx -= WORLD_W;
+  while (dx < -WORLD_W/2) dx += WORLD_W;
+  return Math.abs(dx) < (a.w+b.w)/2+2 && Math.abs(a.y - b.y) < (a.h+b.h)/2+2;
+}
+
+function nearestHuman() {
+  let best = null, bestD = 9999;
+  for (const h of humans) {
+    if (h.state !== 'stand') continue;
+    const d = dist(player, h);
+    if (d < bestD) { bestD = d; best = h; }
+  }
+  return best;
+}
+
+function spawnExplosion(x, y, n, col, speed, life) {
+  for (let i = 0; i < n; i++) {
+    const a = Math.random() * Math.PI * 2;
+    const s = speed * (0.5 + Math.random());
+    particles.push({ x, y, vx: Math.cos(a)*s, vy: Math.sin(a)*s,
+                     life, maxLife: life, col: col || COL.explosion });
+  }
+}
+
+function smartBomb() {
+  if (bombs <= 0) return;
+  bombs--;
+  // Kill everything on screen (and nearby) + spawn big burst
+  const kill = [...landers, ...mutants, ...bombers, ...pods, ...swarmers, ...baiters];
+  for (const e of kill) {
+    const sx = worldToScreen(e.x);
+    if (sx > -200 && sx < CW+200) {
+      spawnExplosion(e.x, e.y, 12, COL.explosion, 120, 0.8);
+      scoreFor(e);
+    }
+  }
+  // Also free captured humans
+  for (const h of humans) {
+    if (h.state === 'carried') { h.state = 'falling'; h.vy = 0; h.carrier = null; }
+  }
+  landers = landers.filter(e => { const sx = worldToScreen(e.x); return sx < -200 || sx > CW+200; });
+  mutants = mutants.filter(e => { const sx = worldToScreen(e.x); return sx < -200 || sx > CW+200; });
+  bombers = bombers.filter(e => { const sx = worldToScreen(e.x); return sx < -200 || sx > CW+200; });
+  pods    = pods.filter(e => { const sx = worldToScreen(e.x); return sx < -200 || sx > CW+200; });
+  swarmers = swarmers.filter(e => { const sx = worldToScreen(e.x); return sx < -200 || sx > CW+200; });
+  baiters = baiters.filter(e => { const sx = worldToScreen(e.x); return sx < -200 || sx > CW+200; });
+  eBullets = [];
+  // Big screen flash
+  for (let i = 0; i < 80; i++) {
+    particles.push({
+      x: camX + Math.random() * CW, y: Math.random() * CH,
+      vx: (Math.random()-0.5)*300, vy: (Math.random()-0.5)*300,
+      life: 0.6, maxLife: 0.6, col: COL.smartBomb,
+    });
+  }
+}
+
+function scoreFor(e) {
+  if (landers.includes(e) || e._type === 'lander') score += 150;
+  else if (mutants.includes(e) || e._type === 'mutant') score += 150;
+  else if (bombers.includes(e) || e._type === 'bomber') score += 250;
+  else if (pods.includes(e) || e._type === 'pod') score += 1000;
+  else if (swarmers.includes(e) || e._type === 'swarmer') score += 150;
+  else if (baiters.includes(e) || e._type === 'baiter') score += 200;
+  if (score > highScore) highScore = score;
+}
+
+function addScore(n) {
+  score += n;
+  if (score > highScore) highScore = score;
+  while (score >= nextExtraLife) {
+    lives++;
+    bombs++;
+    nextExtraLife += 10000;
+    spawnExplosion(player.x, player.y - 30, 20, '#ffffff', 100, 0.8);
+  }
+}
+
+function killPlayer() {
+  if (player.invTimer > 0) return;
+  spawnExplosion(player.x, player.y, 20, '#ff4488', 150, 1.0);
+  lives--;
+  if (lives <= 0) {
+    STATE = 'gameover';
+    return;
+  }
+  // Drop all carried humans
+  for (const h of humans) {
+    if (h.state === 'carried') { h.state = 'falling'; h.vy = 0; h.carrier = null; }
+  }
+  deathTimer = 2.0;
+  STATE = 'dead';
+}
+
+function hyperspace() {
+  if (player.hyperTimer > 0) return;
+  player.x = Math.random() * WORLD_W;
+  player.y = 100 + Math.random() * (CH - 200);
+  player.vx = 0; player.vy = 0;
+  player.hyperTimer = 1.5;
+  player.invTimer = 1.0;
+  camX = player.x - CW/2;
+}
+
+// ─── Update ───────────────────────────────────────────────────────────────────
+let lastTime = 0;
+function update(ts) {
+  const dt = Math.min((ts - lastTime) / 1000, 0.05);
+  lastTime = ts;
+  clearJustPressed();
+
+  if (STATE === 'title') { updateTitle(dt); }
+  else if (STATE === 'playing') { updatePlaying(dt); }
+  else if (STATE === 'dead') { updateDead(dt); }
+  else if (STATE === 'gameover') { updateGameOver(dt); }
+  else if (STATE === 'waveclear') { updateWaveClear(dt); }
+
+  render();
+  requestAnimationFrame(update);
+}
+
+function clearJustPressed() {
+  // handled in consumeJust
+}
+
+function updateTitle(dt) {
+  titleTimer += dt;
+  if (consumeJust('Enter') || consumeJust('Space')) startGame();
+}
+
+function updateDead(dt) {
+  deathTimer -= dt;
+  updateParticles(dt);
+  if (deathTimer <= 0) {
+    resetPlayer();
+    player.invTimer = 3.0;
+    STATE = 'playing';
+  }
+  if (consumeJust('Enter')) {
+    resetPlayer();
+    player.invTimer = 3.0;
+    STATE = 'playing';
+  }
+}
+
+function updateGameOver(dt) {
+  updateParticles(dt);
+  if (consumeJust('Enter') || consumeJust('Space')) {
+    STATE = 'title';
+    titleTimer = 0;
+  }
+}
+
+function updateWaveClear(dt) {
+  waveClearTimer -= dt;
+  updateParticles(dt);
+  if (waveClearTimer <= 0) {
+    wave++;
+    generateTerrain();
+    initStars();
+    resetPlayer();
+    camX = player.x - CW/2;
+    spawnHumans(10);
+    spawnWaveEnemies();
+    mutantWave = false;
+    STATE = 'playing';
+  }
+}
+
+function updatePlaying(dt) {
+  waveTimer += dt;
+
+  // ── Player input ──
+  const THRUST = 3000, DRAG = 0.94, MAX_SPEED = 700, VSPEED = 480;
+
+  if (keys['ArrowRight']) {
+    player.facing = 1;
+    player.vx += THRUST * dt;
+  }
+  if (keys['ArrowLeft']) {
+    player.facing = -1;
+    player.vx -= THRUST * dt;
+  }
+  // Vertical: direct velocity target for snappy response
+  if (keys['ArrowUp'])        player.vy = Math.max(player.vy - VSPEED * dt * 8, -VSPEED);
+  else if (keys['ArrowDown']) player.vy = Math.min(player.vy + VSPEED * dt * 8,  VSPEED);
+  else                        player.vy *= Math.pow(0.80, dt * 60);
+
+  // Reverse (R key or Tab)
+  if (consumeJust('KeyR') || consumeJust('Tab')) {
+    player.facing = -player.facing;
+    player.vx = -player.vx * 0.5;
+  }
+
+  // Auto-fire on Space or Z held
+  const firing = keys['Space'] || keys['KeyZ'];
+  if (firing && !player._fireHeld) { fireBullet(); player._fireHeld = true; }
+  if (!firing) player._fireHeld = false;
+
+  // Smart bomb
+  if (consumeJust('KeyX') || consumeJust('KeyA')) smartBomb();
+
+  // Hyperspace
+  if (consumeJust('KeyS')) hyperspace();
+
+  // Enter starts new game from game over, not fire during play
+
+  // Apply drag & clamp
+  player.vx *= Math.pow(DRAG, dt * 60);
+  player.vx = Math.max(-MAX_SPEED, Math.min(MAX_SPEED, player.vx));
+
+  player.x = wrapX(player.x + player.vx * dt);
+  player.y += player.vy * dt;
+
+  // Clamp y
+  const terrY = getTerrainY(player.x);
+  if (player.y > terrY - 20) { player.y = terrY - 20; player.vy = 0; }
+  if (player.y < 70) { player.y = 70; player.vy = 0; }
+
+  // Update camera (smooth follow)
+  // Wrap-aware camera follow: take the shortest path around the world
+  const targetCamX = player.x - CW / 2;
+  let dcam = targetCamX - camX;
+  if (dcam >  WORLD_W / 2) dcam -= WORLD_W;
+  if (dcam < -WORLD_W / 2) dcam += WORLD_W;
+  camX = ((camX + dcam * Math.min(1, dt * 8)) % WORLD_W + WORLD_W) % WORLD_W;
+
+  // Timers
+  if (player.invTimer > 0) player.invTimer -= dt;
+  if (player.hyperTimer > 0) player.hyperTimer -= dt;
+
+  // ── Update bullets ──
+  const BULLET_SPEED = 500;
+  for (const b of bullets) {
+    b.x = wrapX(b.x + b.vx * dt);
+    b.life -= dt;
+  }
+  bullets = bullets.filter(b => b.life > 0);
+
+  // ── Enemy bullets ──
+  for (const b of eBullets) {
+    b.x = wrapX(b.x + b.vx * dt);
+    b.y += b.vy * dt;
+    b.life -= dt;
+  }
+  eBullets = eBullets.filter(b => b.life > 0 && b.y < CH);
+
+  // ── Landers ──
+  updateLanders(dt);
+  // ── Mutants ──
+  updateMutants(dt);
+  // ── Bombers ──
+  updateBombers(dt);
+  // ── Pods ──
+  updatePods(dt);
+  // ── Swarmers ──
+  updateSwarmers(dt);
+  // ── Baiters ──
+  updateBaiters(dt);
+
+  // ── Humans ──
+  updateHumans(dt);
+
+  // ── Particles ──
+  updateParticles(dt);
+
+  // ── Bullet-Enemy collisions ──
+  checkBulletHits();
+
+  // ── Enemy-Player collisions ──
+  checkEnemyPlayerHit();
+
+  // ── Enemy bullet-player ──
+  checkEBulletPlayerHit();
+
+  // ── Wave clear? ──
+  const allEnemies = landers.length + mutants.length + bombers.length + pods.length + swarmers.length + baiters.length;
+  if (allEnemies === 0) {
+    waveClearBonus = humans.filter(h => h.state === 'stand' || h.state === 'safe').length * 100 * Math.min(wave, 5);
+    addScore(waveClearBonus);
+    waveClearTimer = 3.0;
+    STATE = 'waveclear';
+  }
+
+  // ── Spawn baiters if wave drags on ──
+  const baiterThreshold = 30;
+  const maxBaiters = 2 + wave;
+  if (waveTimer > baiterThreshold && baitersSpawned < maxBaiters) {
+    const side = Math.random() < 0.5 ? 0 : CW;
+    baiters.push(mkBaiter(camX + side, 100 + Math.random() * 200));
+    baitersSpawned++;
+    waveTimer = baiterThreshold - 15; // reset partial
+  }
+}
+
+let _lastFireTime = 0;
+function fireBullet() {
+  const now = performance.now() / 1000;
+  if (now - _lastFireTime < 0.18) return;
+  _lastFireTime = now;
+  bullets.push({
+    x: player.x + player.facing * (player.w / 2 + 4),
+    y: player.y,
+    vx: player.facing * 600 + player.vx * 0.3,
+    w: 56, h: 3,
+    life: 0.6,
+  });
+}
+
+function updateLanders(dt) {
+  for (const l of [...landers]) {
+    l.x = wrapX(l.x + l.vx * dt);
+
+    if (l.state === 'descend') {
+      // Drift toward nearest human
+      const h = nearestHuman();
+      if (h) {
+        let dx = h.x - l.x;
+        while (dx > WORLD_W/2) dx -= WORLD_W;
+        while (dx < -WORLD_W/2) dx += WORLD_W;
+        l.vx += Math.sign(dx) * 20 * dt;
+      }
+      l.vx *= Math.pow(0.98, dt * 60);
+      l.y += l.vy * dt;
+
+      // Lock onto nearby human
+      if (h) {
+        const d = dist(l, h);
+        if (d < 40 && h.state === 'stand') {
+          l.state = 'lock';
+          l.target = h;
+          h.state = 'carried';
+          h.carrier = l;
+        }
+      }
+      // Bounce off ground line
+      const ty = getTerrainY(l.x) - 30;
+      if (l.y > ty) { l.y = ty; l.vy = -Math.abs(l.vy); }
+
+    } else if (l.state === 'lock') {
+      if (!l.target || l.target.state !== 'carried') { l.state = 'descend'; l.target = null; continue; }
+      const ty = getTerrainY(l.x) - 30;
+      if (l.y > ty) l.y = ty;
+      l.y -= 30 * dt;
+      l.target.x = l.x;
+      l.target.y = l.y + 16;
+
+      // Chase target x toward human original pos (already tracked with lander)
+      if (l.y < 60) {
+        // Reached top - human becomes mutant
+        if (l.target) { l.target.state = 'lost'; }
+        mutants.push(mkMutant(l.x, l.y));
+        landers.splice(landers.indexOf(l), 1);
+        spawnExplosion(l.x, l.y, 8, COL.explosion, 80, 0.4);
+        continue;
+      }
+
+    } else if (l.state === 'rise') {
+      l.y -= 80 * dt;
+      if (l.y < 80) { l.y = 80; l.state = 'descend'; }
+    }
+
+    // Keep above terrain
+    const ty = getTerrainY(l.x) - 14;
+    if (l.state === 'descend' && l.y > ty) { l.y = ty; l.vy = Math.abs(l.vy) * -0.5; }
+
+    // Shoot at player occasionally
+    l.shootTimer -= dt;
+    if (l.shootTimer <= 0) {
+      l.shootTimer = 3 + Math.random() * 4;
+      shootAt(l, player, 80);
+    }
+
+    // Clamp x vel
+    l.vx = Math.max(-60, Math.min(60, l.vx));
+  }
+}
+
+function updateMutants(dt) {
+  for (const m of mutants) {
+    // Chase player aggressively
+    let dx = player.x - m.x;
+    while (dx > WORLD_W/2) dx -= WORLD_W;
+    while (dx < -WORLD_W/2) dx += WORLD_W;
+    const dy = player.y - m.y;
+    const d = Math.sqrt(dx*dx + dy*dy) || 1;
+    const speed = 70 + wave * 8;
+    m.vx += (dx/d) * speed * dt * 2;
+    m.vy += (dy/d) * speed * dt * 2;
+    m.vx *= Math.pow(0.92, dt * 60);
+    m.vy *= Math.pow(0.92, dt * 60);
+    const ms = 60 + wave * 10;
+    m.vx = Math.max(-ms, Math.min(ms, m.vx));
+    m.vy = Math.max(-ms, Math.min(ms, m.vy));
+    m.x = wrapX(m.x + m.vx * dt);
+    m.y += m.vy * dt;
+    m.y = Math.max(60, Math.min(getTerrainY(m.x) - 10, m.y));
+
+    m.shootTimer -= dt;
+    if (m.shootTimer <= 0) {
+      m.shootTimer = 1.5 + Math.random() * 2;
+      shootAt(m, player, 140);
+    }
+  }
+}
+
+function updateBombers(dt) {
+  for (const b of bombers) {
+    b.phase += dt * 1.2;
+    b.x = wrapX(b.x + b.vx * dt);
+    b.y += Math.sin(b.phase) * 40 * dt;
+    b.y = Math.max(80, Math.min(CH - 150, b.y));
+
+    b.shootTimer -= dt;
+    if (b.shootTimer <= 0) {
+      b.shootTimer = 2.5 + Math.random() * 3;
+      // Drop a bomb downward
+      eBullets.push({ x: b.x, y: b.y, vx: 0, vy: 120, life: 3, w: 5, h: 5 });
+    }
+  }
+}
+
+function updatePods(dt) {
+  for (const p of pods) {
+    p.x = wrapX(p.x + p.vx * dt);
+    p.y += p.vy * dt;
+    p.y = Math.max(60, Math.min(CH - 180, p.y));
+    p.vx *= Math.pow(0.995, dt * 60);
+    p.vy *= Math.pow(0.995, dt * 60);
+  }
+}
+
+function updateSwarmers(dt) {
+  for (const s of swarmers) {
+    let dx = player.x - s.x;
+    while (dx > WORLD_W/2) dx -= WORLD_W;
+    while (dx < -WORLD_W/2) dx += WORLD_W;
+    const dy = player.y - s.y;
+    const d = Math.sqrt(dx*dx + dy*dy) || 1;
+    const spd = 90 + wave * 10;
+    s.vx += (dx/d) * spd * dt * 3;
+    s.vy += (dy/d) * spd * dt * 3;
+    s.vx *= Math.pow(0.88, dt * 60);
+    s.vy *= Math.pow(0.88, dt * 60);
+    const ms = 100 + wave * 15;
+    s.vx = Math.max(-ms, Math.min(ms, s.vx));
+    s.vy = Math.max(-ms, Math.min(ms, s.vy));
+    s.x = wrapX(s.x + s.vx * dt);
+    s.y += s.vy * dt;
+    s.y = Math.max(60, Math.min(getTerrainY(s.x) - 6, s.y));
+
+    s.shootTimer -= dt;
+    if (s.shootTimer <= 0) {
+      s.shootTimer = 3 + Math.random() * 3;
+      shootAt(s, player, 100);
+    }
+  }
+}
+
+function updateBaiters(dt) {
+  for (const b of baiters) {
+    // Track player y, chase player x
+    const dy = player.y - b.y;
+    b.vy += Math.sign(dy) * 200 * dt;
+    b.vy *= Math.pow(0.90, dt * 60);
+    b.vy = Math.max(-100, Math.min(100, b.vy));
+    b.x = wrapX(b.x + b.vx * dt);
+    b.y += b.vy * dt;
+    b.y = Math.max(60, Math.min(CH - 150, b.y));
+
+    // Reverse if passed player
+    let dx = player.x - b.x;
+    while (dx > WORLD_W/2) dx -= WORLD_W;
+    while (dx < -WORLD_W/2) dx += WORLD_W;
+    if ((b.vx > 0 && dx < -80) || (b.vx < 0 && dx > 80)) b.vx = -b.vx;
+
+    b.shootTimer -= dt;
+    if (b.shootTimer <= 0) {
+      b.shootTimer = 0.6 + Math.random() * 0.8;
+      shootAt(b, player, 160);
+    }
+  }
+}
+
+function updateHumans(dt) {
+  for (const h of humans) {
+    if (h.state === 'stand') continue;
+    if (h.state === 'carried') {
+      // Carrier updates h.x/y
+      continue;
+    }
+    if (h.state === 'falling') {
+      h.vy += 200 * dt;
+      h.y += h.vy * dt;
+      h.x = wrapX(h.x);
+
+      // Check if player catches
+      const dx = Math.abs(h.x - player.x);
+      const ddx = dx > WORLD_W/2 ? WORLD_W - dx : dx;
+      if (ddx < 20 && Math.abs(h.y - player.y) < 20) {
+        h.state = 'safe';
+        addScore(500); // catch mid-air
+        spawnExplosion(h.x, h.y, 5, '#ffff44', 60, 0.4);
+      }
+
+      // Land on terrain
+      const ty = getTerrainY(h.x);
+      if (h.y >= ty - 10) {
+        h.y = ty - 10;
+        if (h.state !== 'safe') {
+          // Splat if falling too fast
+          if (Math.abs(h.vy) > 300) {
+            h.vy = 0;
+            h.state = 'lost';
+          } else {
+            h.vy = 0;
+            h.state = 'stand';
+            addScore(250); // landed safely without player
+          }
+        } else {
+          h.vy = 0;
+        }
+      }
+    }
+    if (h.state === 'safe') {
+      // Gently fall after catch
+      h.vy += 180 * dt;
+      h.y += h.vy * dt;
+      const ty = getTerrainY(h.x);
+      if (h.y >= ty - 10) {
+        h.y = ty - 10; h.vy = 0; h.state = 'stand';
+        addScore(500); // deposit on ground
+        spawnExplosion(h.x, h.y, 5, '#ffff44', 60, 0.4);
+      }
+    }
+  }
+
+  // Check if all humans are gone
+  const alive = humans.filter(h => h.state !== 'lost').length;
+  if (alive === 0 && humans.length > 0) {
+    // All humans dead - convert all landers to mutants, destroy terrain
+    for (const l of landers) mutants.push(mkMutant(l.x, l.y));
+    landers = [];
+    generateTerrain(); // "planet explodes" - new random terrain
+    humans = [];
+    mutantWave = true;
+  }
+}
+
+function updateParticles(dt) {
+  for (const p of particles) {
+    p.x = wrapX(p.x + p.vx * dt);
+    p.y += p.vy * dt;
+    p.vx *= Math.pow(0.92, dt * 60);
+    p.vy *= Math.pow(0.92, dt * 60);
+    p.life -= dt;
+  }
+  particles = particles.filter(p => p.life > 0);
+}
+
+function shootAt(enemy, target, speed) {
+  let dx = target.x - enemy.x;
+  while (dx > WORLD_W/2) dx -= WORLD_W;
+  while (dx < -WORLD_W/2) dx += WORLD_W;
+  const dy = target.y - enemy.y;
+  const d = Math.sqrt(dx*dx + dy*dy) || 1;
+  eBullets.push({ x: enemy.x, y: enemy.y, vx: (dx/d)*speed, vy: (dy/d)*speed, life: 2.5, w: 4, h: 4 });
+}
+
+function checkBulletHits() {
+  const toRemove = new Set();
+  for (const b of bullets) {
+    // vs landers
+    for (let i = landers.length-1; i >= 0; i--) {
+      if (rectHit(b, landers[i])) {
+        const l = landers[i];
+        if (l.state === 'lock' || l.state === 'carry') {
+          if (l.target) { l.target.state = 'falling'; l.target.vy = -20; l.target.carrier = null; }
+        }
+        addScore(150);
+        spawnExplosion(l.x, l.y, 10, COL.explosion, 80, 0.5);
+        landers.splice(i, 1);
+        toRemove.add(b);
+        break;
+      }
+    }
+    // vs mutants
+    for (let i = mutants.length-1; i >= 0; i--) {
+      if (rectHit(b, mutants[i])) {
+        addScore(150);
+        spawnExplosion(mutants[i].x, mutants[i].y, 10, COL.mutant, 80, 0.5);
+        mutants.splice(i, 1);
+        toRemove.add(b);
+        break;
+      }
+    }
+    // vs bombers
+    for (let i = bombers.length-1; i >= 0; i--) {
+      if (rectHit(b, bombers[i])) {
+        addScore(250);
+        spawnExplosion(bombers[i].x, bombers[i].y, 10, COL.bomber, 80, 0.5);
+        bombers.splice(i, 1);
+        toRemove.add(b);
+        break;
+      }
+    }
+    // vs pods
+    for (let i = pods.length-1; i >= 0; i--) {
+      if (rectHit(b, pods[i])) {
+        addScore(1000);
+        const p = pods[i];
+        spawnExplosion(p.x, p.y, 16, COL.pod, 100, 0.6);
+        // Release swarmers
+        const n = 4 + Math.floor(Math.random() * 5);
+        for (let s = 0; s < n; s++) swarmers.push(mkSwarmer(p.x, p.y));
+        pods.splice(i, 1);
+        toRemove.add(b);
+        break;
+      }
+    }
+    // vs swarmers
+    for (let i = swarmers.length-1; i >= 0; i--) {
+      if (rectHit(b, swarmers[i])) {
+        addScore(150);
+        spawnExplosion(swarmers[i].x, swarmers[i].y, 6, COL.swarmer, 60, 0.4);
+        swarmers.splice(i, 1);
+        toRemove.add(b);
+        break;
+      }
+    }
+    // vs baiters
+    for (let i = baiters.length-1; i >= 0; i--) {
+      if (rectHit(b, baiters[i])) {
+        addScore(200);
+        spawnExplosion(baiters[i].x, baiters[i].y, 10, COL.baiter, 80, 0.5);
+        baiters.splice(i, 1);
+        toRemove.add(b);
+        break;
+      }
+    }
+  }
+  bullets = bullets.filter(b => !toRemove.has(b));
+}
+
+function checkEnemyPlayerHit() {
+  if (player.invTimer > 0) return;
+  const enemies = [...landers, ...mutants, ...bombers, ...swarmers, ...baiters];
+  for (const e of enemies) {
+    if (dist(e, player) < 14) { killPlayer(); return; }
+  }
+}
+
+function checkEBulletPlayerHit() {
+  if (player.invTimer > 0) return;
+  for (let i = eBullets.length-1; i >= 0; i--) {
+    const b = eBullets[i];
+    let dx = b.x - player.x;
+    while (dx > WORLD_W/2) dx -= WORLD_W;
+    while (dx < -WORLD_W/2) dx += WORLD_W;
+    if (Math.abs(dx) < 10 && Math.abs(b.y - player.y) < 10) {
+      eBullets.splice(i, 1);
+      killPlayer();
+      return;
+    }
+  }
+}
+
+// ─── Render ───────────────────────────────────────────────────────────────────
+function render() {
+  ctx.fillStyle = COL.bg;
+  ctx.fillRect(0, 0, CW, CH);
+
+  if (STATE === 'title' || STATE === 'gameover') {
+    renderTitle();
+    return;
+  }
+
+  renderStars();
+  renderTerrain();
+  renderHumans();
+  renderEnemies();
+  renderBullets();
+  renderParticles();
+  renderPlayer();
+  renderHUD();
+
+  if (STATE === 'waveclear') renderWaveClear();
+  if (STATE === 'dead') {
+    ctx.fillStyle = 'rgba(0,0,0,0.3)';
+    ctx.fillRect(0, 0, CW, CH);
+  }
+}
+
+function renderTitle() {
+  // Williams title screen
+  ctx.textAlign = 'center';
+
+  // Williams logo (cursive style approximation)
+  ctx.fillStyle = '#cc0000';
+  ctx.font = 'italic bold 24px serif';
+  ctx.fillText('Williams®', CW/2, 100);
+
+  ctx.fillStyle = '#ffffff';
+  ctx.font = 'bold 13px monospace';
+  ctx.fillText('ELECTRONICS INC.', CW/2, 122);
+  ctx.fillText('PRESENTS', CW/2, 140);
+
+  // DEFENDER title
+  drawDefenderTitle(CW/2, 200);
+
+  ctx.fillStyle = '#ffffff';
+  ctx.font = '11px monospace';
+  ctx.fillText('COPYRIGHT © 1980', CW/2, 248);
+
+  if (STATE === 'gameover') {
+    ctx.fillStyle = '#00ff44';
+    ctx.font = 'bold 24px monospace';
+    ctx.fillText('GAME OVER', CW/2, 310);
+    ctx.font = '14px monospace';
+    ctx.fillStyle = '#ffff00';
+    ctx.fillText('SCORE: ' + score, CW/2, 340);
+    ctx.fillText('HIGH SCORE: ' + highScore, CW/2, 362);
+  }
+
+  ctx.fillStyle = Math.floor(titleTimer * 2) % 2 === 0 ? '#ffff00' : '#cc8800';
+  ctx.font = '14px monospace';
+  ctx.fillText('PRESS ENTER TO START', CW/2, STATE === 'gameover' ? 400 : 290);
+
+  // Hall of fame
+  if (STATE !== 'gameover') {
+    renderHallOfFame();
+  }
+}
+
+function drawDefenderTitle(cx, cy) {
+  // Draw "DEFENDER" in chunky red/yellow style
+  const txt = 'DEFENDER';
+  ctx.save();
+  ctx.textAlign = 'center';
+  // Shadow
+  ctx.fillStyle = '#660000';
+  ctx.font = 'bold 52px monospace';
+  ctx.fillText(txt, cx+3, cy+4);
+  // Main
+  const grad = ctx.createLinearGradient(cx-150, cy-50, cx+150, cy+10);
+  grad.addColorStop(0, '#ff4400');
+  grad.addColorStop(0.5, '#ffcc00');
+  grad.addColorStop(1, '#ff2200');
+  ctx.fillStyle = grad;
+  ctx.fillText(txt, cx, cy);
+  ctx.restore();
+}
+
+function renderHallOfFame() {
+  ctx.textAlign = 'left';
+  const entries = [
+    ['ORJ', 21270], ['SAM', 18315], ['LEO', 15920],
+    ['PGO', 14285], ['CRO', 12520], ['MRS', 11035],
+    ['SSR', 8265],  ['TAK', 6010],
+  ];
+  const x1 = 130, x2 = 390;
+  ctx.fillStyle = '#ff44ff';
+  ctx.font = 'bold 15px monospace';
+  ctx.textAlign = 'center';
+  ctx.fillText('DEFENDER HALL OF FAME', CW/2, 330);
+  ctx.font = '11px monospace';
+  ctx.fillStyle = '#ffff00';
+  ctx.textAlign = 'left';
+  ctx.fillText("TODAY'S", x1+30, 350);
+  ctx.fillText('ALL TIME', x2+30, 350);
+  ctx.fillText('GREATEST', x1+20, 364);
+  ctx.fillText('GREATEST', x2+20, 364);
+  for (let i = 0; i < entries.length; i++) {
+    const [name, sc] = entries[i];
+    ctx.fillStyle = '#cc88ff';
+    const row = `${i+1}${name} ${String(sc).padStart(6)}`;
+    ctx.fillText(row, x1, 382 + i * 26);
+    ctx.fillText(row, x2, 382 + i * 26);
+  }
+}
+
+function renderStars() {
+  ctx.fillStyle = COL.star;
+  for (const s of stars) {
+    const sx = worldToScreen(s.x);
+    if (sx < -2 || sx > CW+2) continue;
+    ctx.fillRect(sx - s.r, s.y - s.r, s.r*2, s.r*2);
+  }
+}
+
+function renderTerrain() {
+  ctx.strokeStyle = COL.terrain;
+  ctx.lineWidth = 2;
+  ctx.beginPath();
+  let started = false;
+  for (let sx = -4; sx <= CW + 4; sx += 4) {
+    const wx = camX + sx;
+    const ty = getTerrainY(wx);
+    if (!started) { ctx.moveTo(sx, ty); started = true; }
+    else ctx.lineTo(sx, ty);
+  }
+  ctx.stroke();
+
+  // Draw little "ground" fill below terrain
+  ctx.fillStyle = 'rgba(100,40,0,0.15)';
+  ctx.beginPath();
+  for (let sx = -4; sx <= CW + 4; sx += 4) {
+    const ty = getTerrainY(camX + sx);
+    if (sx === -4) ctx.moveTo(sx, ty);
+    else ctx.lineTo(sx, ty);
+  }
+  ctx.lineTo(CW+4, CH);
+  ctx.lineTo(-4, CH);
+  ctx.closePath();
+  ctx.fill();
+}
+
+function renderHumans() {
+  for (const h of humans) {
+    if (h.state === 'lost') continue;
+    const sx = worldToScreen(h.x);
+    if (sx < -10 || sx > CW+10) continue;
+    const col = h.state === 'carried' ? COL.humanCarried : COL.human;
+    drawHuman(sx, h.y, col);
+  }
+}
+
+function drawHuman(sx, sy, col) {
+  ctx.fillStyle = col;
+  // Head
+  ctx.beginPath();
+  ctx.arc(sx, sy - 8, 3, 0, Math.PI*2);
+  ctx.fill();
+  // Body
+  ctx.fillRect(sx-1, sy-5, 2, 7);
+  // Legs
+  ctx.fillRect(sx-3, sy+2, 2, 5);
+  ctx.fillRect(sx+1, sy+2, 2, 5);
+  // Arms
+  ctx.fillRect(sx-5, sy-3, 4, 1);
+  ctx.fillRect(sx+1, sy-3, 4, 1);
+}
+
+function renderEnemies() {
+  for (const l of landers) {
+    const sx = worldToScreen(l.x);
+    if (sx < -20 || sx > CW+20) continue;
+    drawLander(sx, l.y);
+  }
+  for (const m of mutants) {
+    const sx = worldToScreen(m.x);
+    if (sx < -20 || sx > CW+20) continue;
+    drawMutant(sx, m.y);
+  }
+  for (const b of bombers) {
+    const sx = worldToScreen(b.x);
+    if (sx < -20 || sx > CW+20) continue;
+    drawBomber(sx, b.y);
+  }
+  for (const p of pods) {
+    const sx = worldToScreen(p.x);
+    if (sx < -20 || sx > CW+20) continue;
+    drawPod(sx, p.y);
+  }
+  for (const s of swarmers) {
+    const sx = worldToScreen(s.x);
+    if (sx < -10 || sx > CW+10) continue;
+    drawSwarmer(sx, s.y);
+  }
+  for (const b of baiters) {
+    const sx = worldToScreen(b.x);
+    if (sx < -20 || sx > CW+20) continue;
+    drawBaiter(sx, b.y);
+  }
+  // Enemy bullets
+  ctx.fillStyle = '#ff4400';
+  for (const b of eBullets) {
+    const sx = worldToScreen(b.x);
+    if (sx < -5 || sx > CW+5) continue;
+    ctx.fillRect(sx-2, b.y-2, 4, 4);
+  }
+}
+
+function drawLander(sx, sy) {
+  ctx.fillStyle = COL.lander;
+  // Body
+  ctx.fillRect(sx-6, sy-7, 12, 9);
+  // Top dome
+  ctx.beginPath();
+  ctx.arc(sx, sy-7, 5, Math.PI, 0);
+  ctx.fill();
+  // Legs
+  ctx.fillStyle = COL.landerDark;
+  ctx.fillRect(sx-7, sy+2, 3, 5);
+  ctx.fillRect(sx-1, sy+2, 3, 5);
+  ctx.fillRect(sx+4, sy+2, 3, 5);
+  // Eyes
+  ctx.fillStyle = '#ff0000';
+  ctx.fillRect(sx-3, sy-5, 2, 2);
+  ctx.fillRect(sx+1, sy-5, 2, 2);
+}
+
+function drawMutant(sx, sy) {
+  ctx.fillStyle = COL.mutant;
+  // X shape
+  ctx.save();
+  ctx.translate(sx, sy);
+  for (let a = 0; a < 4; a++) {
+    ctx.save();
+    ctx.rotate(a * Math.PI/4);
+    ctx.fillRect(-2, -10, 4, 20);
+    ctx.restore();
+  }
+  ctx.beginPath();
+  ctx.arc(0, 0, 4, 0, Math.PI*2);
+  ctx.fill();
+  ctx.restore();
+}
+
+function drawBomber(sx, sy) {
+  ctx.fillStyle = COL.bomber;
+  ctx.beginPath();
+  ctx.arc(sx, sy, 6, 0, Math.PI*2);
+  ctx.fill();
+  ctx.fillStyle = '#ff4400';
+  ctx.beginPath();
+  ctx.arc(sx, sy, 3, 0, Math.PI*2);
+  ctx.fill();
+}
+
+function drawPod(sx, sy) {
+  ctx.fillStyle = COL.pod;
+  // Spiky pod
+  ctx.save();
+  ctx.translate(sx, sy);
+  ctx.beginPath();
+  for (let i = 0; i < 8; i++) {
+    const a = i * Math.PI / 4;
+    const r = i % 2 === 0 ? 12 : 7;
+    if (i === 0) ctx.moveTo(Math.cos(a)*r, Math.sin(a)*r);
+    else ctx.lineTo(Math.cos(a)*r, Math.sin(a)*r);
+  }
+  ctx.closePath();
+  ctx.fill();
+  ctx.restore();
+}
+
+function drawSwarmer(sx, sy) {
+  ctx.fillStyle = COL.swarmer;
+  ctx.fillRect(sx-3, sy-3, 6, 6);
+  ctx.fillStyle = '#ff8800';
+  ctx.fillRect(sx-1, sy-1, 2, 2);
+}
+
+function drawBaiter(sx, sy) {
+  ctx.fillStyle = COL.baiter;
+  // Elongated diamond
+  ctx.beginPath();
+  ctx.moveTo(sx-12, sy);
+  ctx.lineTo(sx, sy-5);
+  ctx.lineTo(sx+12, sy);
+  ctx.lineTo(sx, sy+5);
+  ctx.closePath();
+  ctx.fill();
+  ctx.fillStyle = '#004444';
+  ctx.fillRect(sx-2, sy-1, 4, 2);
+}
+
+function renderBullets() {
+  ctx.fillStyle = COL.bullet;
+  for (const b of bullets) {
+    const sx = worldToScreen(b.x);
+    if (sx < -30 || sx > CW+30) continue;
+    // Long horizontal laser bolt
+    ctx.fillRect(sx - b.w/2, b.y - b.h/2, b.w, b.h);
+    // Brighter core
+    ctx.fillStyle = '#ffffff';
+    ctx.fillRect(sx - b.w/4, b.y - 1, b.w/2, 2);
+    ctx.fillStyle = COL.bullet;
+  }
+}
+
+function renderParticles() {
+  for (const p of particles) {
+    const sx = worldToScreen(p.x);
+    if (sx < -5 || sx > CW+5) continue;
+    const alpha = p.life / p.maxLife;
+    ctx.globalAlpha = alpha;
+    ctx.fillStyle = p.col;
+    ctx.fillRect(sx - 2, p.y - 2, 4, 4);
+  }
+  ctx.globalAlpha = 1;
+}
+
+function renderPlayer() {
+  if (STATE === 'dead') return;
+  if (player.invTimer > 0 && Math.floor(player.invTimer * 10) % 2 === 0) return;
+  const sx = worldToScreen(player.x);
+  drawPlayerShip(sx, player.y, player.facing);
+}
+
+function drawPlayerShip(sx, sy, facing) {
+  ctx.save();
+  ctx.translate(sx, sy);
+  ctx.scale(facing, 1);
+
+  // Main body - elongated teardrop
+  ctx.fillStyle = COL.player;
+  ctx.beginPath();
+  ctx.moveTo(16, 0);
+  ctx.lineTo(-8, -6);
+  ctx.lineTo(-14, 0);
+  ctx.lineTo(-8, 6);
+  ctx.closePath();
+  ctx.fill();
+
+  // Cockpit
+  ctx.fillStyle = '#440044';
+  ctx.beginPath();
+  ctx.arc(4, 0, 4, 0, Math.PI*2);
+  ctx.fill();
+  ctx.fillStyle = '#8800ff';
+  ctx.beginPath();
+  ctx.arc(4, 0, 2, 0, Math.PI*2);
+  ctx.fill();
+
+  // Engine glow
+  ctx.fillStyle = '#ff8800';
+  ctx.beginPath();
+  ctx.moveTo(-14, 0);
+  ctx.lineTo(-20, -3);
+  ctx.lineTo(-20, 3);
+  ctx.closePath();
+  ctx.fill();
+
+  // Wing fin
+  ctx.fillStyle = COL.playerDark;
+  ctx.beginPath();
+  ctx.moveTo(-4, 0);
+  ctx.lineTo(-8, -10);
+  ctx.lineTo(4, -4);
+  ctx.closePath();
+  ctx.fill();
+
+  ctx.restore();
+}
+
+function renderHUD() {
+  // Score top-left
+  ctx.fillStyle = COL.score;
+  ctx.font = 'bold 16px monospace';
+  ctx.textAlign = 'left';
+  ctx.fillText(score.toString().padStart(6,'0'), 8, 20);
+
+  // Lives - small ship icons below score
+  for (let i = 0; i < Math.min(lives, 6); i++) {
+    ctx.save();
+    ctx.translate(30 + i * 22, 38);
+    ctx.scale(0.8, 0.8);
+    drawPlayerShip(0, 0, 1);
+    ctx.restore();
+  }
+
+  // Bombs - small squares next to lives
+  const bombStartX = 30 + Math.min(lives, 6) * 22 + 6;
+  for (let i = 0; i < bombs; i++) {
+    ctx.fillStyle = COL.bomb;
+    ctx.fillRect(bombStartX + i * 11, 31, 8, 8);
+  }
+
+  // Scanner
+  renderScanner();
+}
+
+function renderScanner() {
+  // Background
+  ctx.fillStyle = 'rgba(0,0,0,0.7)';
+  ctx.fillRect(SC_X - 1, SC_Y - 1, SC_W + 2, SC_H + 2);
+
+  // Border (blue for odd waves, green for even)
+  const borderCol = wave % 2 === 0 ? COL.scanBorderWave : COL.scanBorder;
+  ctx.strokeStyle = borderCol;
+  ctx.lineWidth = 2;
+  ctx.strokeRect(SC_X, SC_Y, SC_W, SC_H);
+
+  const scaleX = SC_W / WORLD_W;
+  const scaleY = SC_H / CH;
+
+  // Terrain in scanner
+  ctx.strokeStyle = COL.terrain;
+  ctx.lineWidth = 1;
+  ctx.beginPath();
+  for (let i = 0; i < TSEG; i++) {
+    const wx = i * SEG_W;
+    const sx = SC_X + wx * scaleX;
+    const sy = SC_Y + terrain[i] * scaleY;
+    if (i === 0) ctx.moveTo(sx, sy);
+    else ctx.lineTo(sx, sy);
+  }
+  ctx.stroke();
+
+  // Humans
+  ctx.fillStyle = COL.human;
+  for (const h of humans) {
+    if (h.state === 'lost') continue;
+    ctx.fillRect(SC_X + h.x * scaleX - 1, SC_Y + h.y * scaleY - 1, 2, 2);
+  }
+
+  // Landers
+  ctx.fillStyle = COL.lander;
+  for (const l of landers) ctx.fillRect(SC_X + l.x * scaleX - 1, SC_Y + l.y * scaleY - 1, 2, 2);
+  // Mutants
+  ctx.fillStyle = COL.mutant;
+  for (const m of mutants) ctx.fillRect(SC_X + m.x * scaleX - 1, SC_Y + m.y * scaleY - 1, 2, 2);
+  // Bombers
+  ctx.fillStyle = COL.bomber;
+  for (const b of bombers) ctx.fillRect(SC_X + b.x * scaleX - 1, SC_Y + b.y * scaleY - 1, 2, 2);
+  // Pods
+  ctx.fillStyle = COL.pod;
+  for (const p of pods) ctx.fillRect(SC_X + p.x * scaleX - 1, SC_Y + p.y * scaleY - 1, 2, 2);
+  // Swarmers
+  ctx.fillStyle = COL.swarmer;
+  for (const s of swarmers) ctx.fillRect(SC_X + s.x * scaleX - 1, SC_Y + s.y * scaleY - 1, 2, 2);
+  // Baiters
+  ctx.fillStyle = COL.baiter;
+  for (const b of baiters) ctx.fillRect(SC_X + b.x * scaleX - 1, SC_Y + b.y * scaleY - 1, 2, 2);
+
+  // Player (white square)
+  ctx.fillStyle = '#ffffff';
+  const px = SC_X + wrapX(player.x) * scaleX;
+  const py = SC_Y + player.y * scaleY;
+  ctx.fillRect(px - 2, py - 2, 4, 4);
+
+  // Viewport indicator (clipped to scanner bounds)
+  ctx.save();
+  ctx.beginPath();
+  ctx.rect(SC_X, SC_Y, SC_W, SC_H);
+  ctx.clip();
+  ctx.strokeStyle = 'rgba(255,255,255,0.35)';
+  ctx.lineWidth = 1;
+  const vx1 = SC_X + ((camX % WORLD_W + WORLD_W) % WORLD_W) * scaleX;
+  const vw = CW * scaleX;
+  ctx.strokeRect(vx1, SC_Y, vw, SC_H);
+  // Wrap-around: draw again if viewport straddles right edge
+  if (vx1 + vw > SC_X + SC_W) ctx.strokeRect(vx1 - SC_W, SC_Y, vw, SC_H);
+  ctx.restore();
+
+  // "SCANNER" label
+  ctx.fillStyle = '#00ccff';
+  ctx.font = '10px monospace';
+  ctx.textAlign = 'center';
+  ctx.fillText('SCANNER', SC_X + SC_W/2, SC_Y + SC_H + 12);
+}
+
+function renderWaveClear() {
+  ctx.fillStyle = 'rgba(0,0,0,0.5)';
+  ctx.fillRect(0, 0, CW, CH);
+  ctx.textAlign = 'center';
+  ctx.fillStyle = '#00ff44';
+  ctx.font = 'bold 24px monospace';
+  ctx.fillText('WAVE ' + wave + ' CLEARED!', CW/2, CH/2 - 40);
+  if (mutantWave) {
+    ctx.fillStyle = '#00ffff';
+    ctx.font = 'bold 18px monospace';
+    ctx.fillText('PLANET RESTORED', CW/2, CH/2 - 10);
+  }
+  ctx.fillStyle = '#ffff00';
+  ctx.font = '16px monospace';
+  ctx.fillText('BONUS: ' + waveClearBonus, CW/2, CH/2 + 20);
+  ctx.fillStyle = '#ffffff';
+  ctx.font = '12px monospace';
+  ctx.fillText('WAVE ' + (wave+1) + ' INCOMING...', CW/2, CH/2 + 50);
+}
+
+// ─── Boot ────────────────────────────────────────────────────────────────────
+generateTerrain();
+initStars();
+resetPlayer();
+camX = 0;
+requestAnimationFrame(ts => { lastTime = ts; requestAnimationFrame(update); });
+</script>
+</body>
+</html>
